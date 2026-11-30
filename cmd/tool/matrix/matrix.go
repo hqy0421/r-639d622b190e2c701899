@@ -36,6 +36,13 @@ type options struct {
 	timingFilesPattern string
 	debug              bool
 
+	// grouping and resource constraints
+	groupSpecs       []string
+	groupTierSpecs   []string
+	groupsFile       string
+	partitionTiers   string
+	estimateDuration time.Duration
+
 	// shims for testing
 	stdin  io.Reader
 	stdout io.Writer
@@ -52,6 +59,16 @@ func setupFlags(name string) (*pflag.FlagSet, *options) {
 		"number of parallel partitions to create in the test matrix")
 	flags.StringVar(&opts.timingFilesPattern, "timing-files", "",
 		"glob pattern to match files that contain test2json events, ex: ./logs/*.log")
+	flags.StringArrayVar(&opts.groupSpecs, "group", nil,
+		"keep packages in the same partition; repeatable, ex: --group db=pkg/a,pkg/b")
+	flags.StringArrayVar(&opts.groupTierSpecs, "group-tier", nil,
+		"minimum resource tier for a package group; repeatable, ex: --group-tier db=2")
+	flags.StringVar(&opts.groupsFile, "groups-file", "",
+		"path to a JSON file with package groups and partition tiers")
+	flags.StringVar(&opts.partitionTiers, "partition-tiers", "",
+		"comma separated resource tier for each partition, ex: 2,1,1,0")
+	flags.DurationVar(&opts.estimateDuration, "estimate-duration", 0,
+		"duration to assume for packages without timing history")
 	flags.BoolVar(&opts.debug, "debug", false,
 		"enable debug logging")
 	return flags, opts
@@ -70,6 +87,20 @@ that splits the packages by previous run times to minimize overall CI runtime.
 The output of the command is a JSON object that can be used as the matrix
 strategy for a test job.
 
+Packages that must run in the same partition (for example, packages that share
+a process or a fixture) can be bound together with --group. Every valid package
+in a group is always placed in the same partition, and each package appears
+exactly once in the matrix.
+
+Groups may require a minimum resource tier with --group-tier, and each
+partition advertises a tier with --partition-tiers. A group is only placed in a
+partition whose tier is at least the tier required by the group. When no
+partition satisfies the requirement the command reports the specific conflict
+instead of producing an invalid matrix.
+
+    go list ./... | %[1]s --timing-files ./*.log --partitions 3 \
+        --group db=pkg/store,pkg/cache --group-tier db=2 \
+        --partition-tiers 2,1,1 >> $GITHUB_OUTPUT
 
 Flags:
 `, name)
@@ -105,7 +136,27 @@ func run(opts options) error {
 		return err
 	}
 
-	buckets := bucketPackages(packagePercentile(pkgTiming), pkgs, opts.numPartitions)
+	groups, partitionTiers, err := resolveGroups(opts)
+	if err != nil {
+		return err
+	}
+
+	timing := packagePercentile(pkgTiming)
+	var buckets []bucket
+	if len(groups) > 0 || len(partitionTiers) > 0 || opts.estimateDuration != 0 {
+		estimate := opts.estimateDuration
+		if estimate == 0 {
+			estimate = estimateDuration(pkgs, timing)
+		}
+		buckets, err = placePackages(
+			timing, pkgs, groups, partitionTiers,
+			opts.numPartitions, estimate)
+		if err != nil {
+			return err
+		}
+	} else {
+		buckets = bucketPackages(timing, cleanPackageList(pkgs), opts.numPartitions)
+	}
 	return writeMatrix(opts.stdout, buckets)
 }
 
@@ -221,6 +272,7 @@ func minBucket(buckets []bucket) int {
 type bucket struct {
 	Total    time.Duration
 	Packages []string
+	Tier     int
 }
 
 type matrix struct {
@@ -232,6 +284,7 @@ type Partition struct {
 	EstimatedRuntime string `json:"estimatedRuntime"`
 	Packages         string `json:"packages"`
 	Description      string `json:"description"`
+	Tier             int    `json:"tier,omitempty"`
 }
 
 func writeMatrix(out io.Writer, buckets []bucket) error {
@@ -241,6 +294,7 @@ func writeMatrix(out io.Writer, buckets []bucket) error {
 			ID:               i,
 			EstimatedRuntime: bucket.Total.String(),
 			Packages:         strings.Join(bucket.Packages, " "),
+			Tier:             bucket.Tier,
 		}
 		if len(bucket.Packages) > 0 {
 			var extra string
